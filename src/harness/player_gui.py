@@ -4253,7 +4253,8 @@ def launch_player(
             depth_queue: List[Tuple[int, int, str, Any]] = []
             for ty in range(start_ty, end_ty):
                 if ty in pri1_rows or ty in pri1_autos:
-                    depth_queue.append((ty * TILE_PX, 0, "row", ty))
+                    # RMXP priority=1 covers characters on the same tile row while yielding to rows below.
+                    depth_queue.append((ty * TILE_PX, 3, "row", ty))
             for ev, page in session.active_events_on_map():
                 gfx_fields = page.get("graphic", {}).get("fields", {})
                 gfx_name = str(gfx_fields.get("character_name", ""))
@@ -4276,7 +4277,7 @@ def launch_player(
                         nst = getattr(session, "npc_jump_state", {}).get((session.map_id, int(ev["id"])), {})
                         ev_jump = compute_jump_arc_px(int(nst.get("frames", 0)), int(nst.get("total", 0)))
                         ev_bush = session.tile_has_passage_flag(int(ev["x"]), int(ev["y"]), 0x40)
-                        layer_ord = 3 if page.get("always_on_top") else 1
+                        layer_ord = 4 if page.get("always_on_top") else 1
                         depth_queue.append(
                             (ey_world, layer_ord, "char", (gfx_name, ev_dir, ex_px, ey_px, (240, 200, 75), ev_col, ev_op, ev_bl, ev_jump, ev_hue, ev_bush))
                         )
@@ -4546,25 +4547,104 @@ def launch_rgss_script_player(
         pass
 
     vm_ref: Dict[str, Any] = {}
-    win_state: Dict[str, Any] = {"screen": None, "fullscreen": False, "last_bgm": None, "se_cursor": 0, "stop": False}
+    win_state: Dict[str, Any] = {
+        "screen": None,
+        "fullscreen": False,
+        "last_bgm": None,
+        "bgm_buf": None,
+        "se_cache": {},
+        "se_cursor": 0,
+        "stop": False,
+    }
     clock = pygame.time.Clock()
+
+    keydown_to_sym = {
+        pygame.K_DOWN: "DOWN",
+        pygame.K_LEFT: "LEFT",
+        pygame.K_RIGHT: "RIGHT",
+        pygame.K_UP: "UP",
+        pygame.K_z: "C",
+        pygame.K_RETURN: "C",
+        pygame.K_KP_ENTER: "C",
+        pygame.K_SPACE: "C",
+        pygame.K_x: "B",
+        pygame.K_ESCAPE: "B",
+        pygame.K_BACKSPACE: "B",
+        pygame.K_LSHIFT: "SHIFT",
+        pygame.K_RSHIFT: "SHIFT",
+        pygame.K_LCTRL: "CTRL",
+        pygame.K_RCTRL: "CTRL",
+        pygame.K_q: "L",
+        pygame.K_PAGEUP: "L",
+        pygame.K_w: "R",
+        pygame.K_PAGEDOWN: "R",
+        pygame.K_F5: "F5",
+        pygame.K_F6: "F6",
+        pygame.K_F7: "F7",
+        pygame.K_F8: "F8",
+        pygame.K_F9: "F9",
+    }
+    scancode_to_sym: Dict[int, str] = {}
+    for sc_attr, sym in (
+        ("KSCAN_Z", "C"),
+        ("KSCAN_X", "B"),
+        ("KSCAN_Q", "L"),
+        ("KSCAN_W", "R"),
+        ("KSCAN_RETURN", "C"),
+        ("KSCAN_KP_ENTER", "C"),
+        ("KSCAN_SPACE", "C"),
+        ("KSCAN_ESCAPE", "B"),
+    ):
+        sc_val = getattr(pygame, sc_attr, None)
+        if isinstance(sc_val, int):
+            scancode_to_sym[sc_val] = sym
+
+    def _to_logical_mouse(pos: Tuple[int, int], sess: Any) -> Tuple[int, int]:
+        scr = win_state.get("screen")
+        if scr is None:
+            return int(pos[0]), int(pos[1])
+        sw, sh = scr.get_size()
+        if sw <= 0 or sh <= 0:
+            return int(pos[0]), int(pos[1])
+        return int(pos[0] * sess.width / sw), int(pos[1] * sess.height / sh)
 
     def _sync_input_and_events(sess: Any) -> bool:
         for ev in pygame.event.get():
             if ev.type == pygame.QUIT:
                 return False
-            if ev.type == pygame.KEYDOWN and ev.key == pygame.K_F11:
-                win_state["fullscreen"] = not win_state["fullscreen"]
-                flags = pygame.FULLSCREEN if win_state["fullscreen"] else pygame.RESIZABLE
-                win_state["screen"] = pygame.display.set_mode((sess.width, sess.height), flags)
+            if ev.type == pygame.KEYDOWN:
+                if ev.key == pygame.K_F11:
+                    win_state["fullscreen"] = not win_state["fullscreen"]
+                    flags = pygame.FULLSCREEN if win_state["fullscreen"] else pygame.RESIZABLE
+                    win_state["screen"] = pygame.display.set_mode((sess.width, sess.height), flags)
+                    if hasattr(pygame.key, "stop_text_input"):
+                        try:
+                            pygame.key.stop_text_input()
+                        except Exception:
+                            pass
+                    continue
+                sym = keydown_to_sym.get(ev.key)
+                if sym is None:
+                    sym = scancode_to_sym.get(getattr(ev, "scancode", -1))
+                if sym is not None:
+                    sess.input.latch_key_down(sym)
+                    if sym == "SHIFT":
+                        sess.input.latch_key_down("A")
+            elif ev.type == pygame.MOUSEMOTION:
+                mx, my = _to_logical_mouse(ev.pos, sess)
+                sess.input.set_mouse_state(mx, my)
+            elif ev.type == pygame.MOUSEBUTTONDOWN:
+                mx, my = _to_logical_mouse(ev.pos, sess)
+                btn = int(getattr(ev, "button", 1))
+                sess.input.set_mouse_state(mx, my, clicked=(btn == 1), right_clicked=(btn == 3))
         keys = pygame.key.get_pressed()
         keymap = {
             "DOWN": bool(keys[pygame.K_DOWN]),
             "LEFT": bool(keys[pygame.K_LEFT]),
             "RIGHT": bool(keys[pygame.K_RIGHT]),
             "UP": bool(keys[pygame.K_UP]),
-            "C": bool(keys[pygame.K_z] or keys[pygame.K_RETURN] or keys[pygame.K_SPACE]),
-            "B": bool(keys[pygame.K_x] or keys[pygame.K_ESCAPE]),
+            "C": bool(keys[pygame.K_z] or keys[pygame.K_RETURN] or keys[pygame.K_KP_ENTER] or keys[pygame.K_SPACE]),
+            "B": bool(keys[pygame.K_x] or keys[pygame.K_ESCAPE] or keys[pygame.K_BACKSPACE]),
             "A": bool(keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]),
             "SHIFT": bool(keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]),
             "CTRL": bool(keys[pygame.K_LCTRL] or keys[pygame.K_RCTRL]),
@@ -4591,21 +4671,33 @@ def launch_rgss_script_player(
                 if bgm_name:
                     raw = sess.resolver.read_bytes(bgm_name, extensions=(".ogg", ".wav", ".mp3", ".mid"))
                     if raw:
-                        pygame.mixer.music.load(io.BytesIO(raw))
+                        buf = io.BytesIO(raw)
+                        win_state["bgm_buf"] = buf
+                        pygame.mixer.music.load(buf)
                         pygame.mixer.music.set_volume(max(0.0, min(1.0, float(cur_bgm.get("volume", 100)) / 100.0)))
                         pygame.mixer.music.play(-1)
                 else:
                     pygame.mixer.music.stop()
+                    win_state["bgm_buf"] = None
             except Exception:
                 pass
         se_list = sess.audio.se_events
+        se_cache: Dict[str, Any] = win_state["se_cache"]
         while win_state["se_cursor"] < len(se_list):
             ev = se_list[win_state["se_cursor"]]
             win_state["se_cursor"] += 1
             try:
-                raw = sess.resolver.read_bytes(ev.get("filename", ""), extensions=(".wav", ".ogg", ".mp3"))
-                if raw:
-                    snd = pygame.mixer.Sound(io.BytesIO(raw))
+                fname = str(ev.get("filename", ""))
+                if not fname:
+                    continue
+                snd = se_cache.get(fname)
+                if snd is None:
+                    raw = sess.resolver.read_bytes(fname, extensions=(".wav", ".ogg", ".mp3"))
+                    if raw:
+                        snd = pygame.mixer.Sound(io.BytesIO(raw))
+                        if len(se_cache) < 64:
+                            se_cache[fname] = snd
+                if snd is not None:
                     snd.set_volume(max(0.0, min(1.0, float(ev.get("volume", 100)) / 100.0)))
                     snd.play()
             except Exception:
@@ -4616,6 +4708,11 @@ def launch_rgss_script_player(
         if win_state["screen"] is None:
             pygame.display.set_caption(f"RPG Creator RGSS Player ({sess.version.upper()})")
             win_state["screen"] = pygame.display.set_mode((sess.width, sess.height), pygame.RESIZABLE)
+            if hasattr(pygame.key, "stop_text_input"):
+                try:
+                    pygame.key.stop_text_input()
+                except Exception:
+                    pass
         if not _sync_input_and_events(sess):
             win_state["stop"] = True
             return False
@@ -4645,20 +4742,33 @@ def launch_rgss_script_player(
             result = vm.run_project_scripts(external_only=external_only)
             if not result["ok"]:
                 sys.stderr.write(f"[RGSS VM ERROR]\n{result['error']}\n")
-            if max_frames is None and not win_state["stop"]:
+            if not result["ok"] and max_frames is None and not win_state["stop"]:
                 if win_state["screen"] is None:
                     pygame.display.set_caption(f"RPG Creator RGSS Player ({vm.session.version.upper()})")
                     win_state["screen"] = pygame.display.set_mode((vm.session.width, vm.session.height))
+                err_lines = str(result.get("error") or "Unknown RGSS VM error").splitlines()[:10]
+                err_font = pygame.font.SysFont("malgungothic,arial", 15)
                 waiting = True
                 while waiting:
-                    if not _sync_input_and_events(vm.session):
-                        waiting = False
-                    keys = pygame.key.get_pressed()
-                    if keys[pygame.K_ESCAPE] or keys[pygame.K_RETURN]:
-                        waiting = False
-                    rgb = vm.session.last_frame.convert("RGB")
-                    surf = pygame.image.fromstring(rgb.tobytes(), rgb.size, "RGB")
-                    win_state["screen"].blit(surf, (0, 0))
+                    for ev in pygame.event.get():
+                        if ev.type == pygame.QUIT:
+                            waiting = False
+                        elif ev.type == pygame.KEYDOWN and ev.key in (
+                            pygame.K_ESCAPE,
+                            pygame.K_RETURN,
+                            pygame.K_KP_ENTER,
+                            pygame.K_SPACE,
+                        ):
+                            waiting = False
+                        elif ev.type == pygame.MOUSEBUTTONDOWN:
+                            waiting = False
+                    screen = win_state["screen"]
+                    screen.fill((24, 14, 20))
+                    title_s = err_font.render("[RGSS VM ERROR] - ESC / Enter / Click to close", True, (255, 110, 110))
+                    screen.blit(title_s, (20, 20))
+                    for idx_l, line in enumerate(err_lines):
+                        ls = err_font.render(line[:90], True, (240, 235, 240))
+                        screen.blit(ls, (20, 56 + idx_l * 24))
                     pygame.display.flip()
                     clock.tick(30)
             return 0 if result["ok"] else 1

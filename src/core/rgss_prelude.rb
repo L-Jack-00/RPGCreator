@@ -1004,6 +1004,11 @@ module Input
   def self.repeat?(sym); !!RPGCreatorHost.call("input_state", { "kind" => "repeat", "sym" => sym.to_s }); end
   def self.dir4; RPGCreatorHost.call("input_state", { "kind" => "dir4" }).to_i; end
   def self.dir8; RPGCreatorHost.call("input_state", { "kind" => "dir8" }).to_i; end
+  def self.mouse_state; RPGCreatorHost.call("input_state", { "kind" => "mouse" }); end
+  def self.mouse_x; (mouse_state["x"] || -1).to_i; end
+  def self.mouse_y; (mouse_state["y"] || -1).to_i; end
+  def self.mouse_click?; !!mouse_state["click"]; end
+  def self.mouse_rclick?; !!mouse_state["rclick"]; end
 end
 
 module Audio

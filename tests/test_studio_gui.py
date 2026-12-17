@@ -688,6 +688,92 @@ class TestStudioWorkspaceLifecycleAndScriptUndo(unittest.TestCase):
             except Exception:
                 pass
 
+    def test_player_foliage_priority_occlusion(self) -> None:
+        import os
+        from PIL import Image
+        from src.core.editor import paint_map
+        from src.harness.player_gui import launch_player
+
+        os.environ["SDL_VIDEODRIVER"] = "dummy"
+        os.environ["SDL_AUDIODRIVER"] = "dummy"
+        gfx = self.tmp / "rmxp" / "Graphics"
+        # Create custom tileset where 385=green foliage(pri=1) and 387=emerald canopy(pri=2), and 32x48 blue hero
+        ts_img = Image.new("RGBA", (256, 64), (30, 30, 30, 255))
+        ts_img.paste((24, 190, 60, 255), (32, 0, 64, 32))   # 385
+        ts_img.paste((12, 220, 90, 255), (96, 0, 128, 32))  # 387
+        ts_img.save(gfx / "Tilesets" / "sample_town.png")
+        hero_sheet = Image.new("RGBA", (128, 192), (40, 100, 245, 255))
+        hero_sheet.save(gfx / "Characters" / "hero.png")
+
+        ts_entry = get_db_entry(self.ir_dir, "tilesets", 1)
+        flds = ts_entry["fields"]
+        flds["passages"]["data"][385] = 0
+        flds["passages"]["data"][387] = 0
+        flds["priorities"]["data"][385] = 1
+        flds["priorities"]["data"][387] = 2
+        set_db_entry(self.ir_dir, "tilesets", 1, {"passages": flds["passages"], "priorities": flds["priorities"]}, record_undo=False)
+        # Map 1: start hero at (4, 4) where layer_1 has pri=1 tile 385, and also place pri=2 tile 387 at (5, 3) above (5, 4)
+        paint_map(self.ir_dir, map_id=1, layer=1, tile_id=385, points=[(4, 4)], record_undo=False)
+        paint_map(self.ir_dir, map_id=1, layer=1, tile_id=387, points=[(5, 3)], record_undo=False)
+        set_db_entry(self.ir_dir, "system", 1, {"start_x": 4, "start_y": 4}, record_undo=False)
+
+        seen_pixels = {}
+
+        def _check_frame(tick, screen, sess):
+            if tick == 0:
+                # Same-row pri=1 tile 385 at (4,4) must cover hero standing at (4,4)
+                seen_pixels["same_row_pri1"] = screen.get_at((4 * 32 + 16, 4 * 32 + 16))[:3]
+                sess.x, sess.y = 5, 4
+            elif tick == 1:
+                # Overhead pri=2 canopy 387 at (5,3) must cover 48px hero's head when standing at (5,4)
+                seen_pixels["overhead_pri2"] = screen.get_at((5 * 32 + 16, 3 * 32 + 24))[:3]
+
+        rc = launch_player(self.ir_dir, graphics_dir=gfx, max_frames=2, on_frame=_check_frame, start_on_title=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_pixels["same_row_pri1"], (24, 190, 60))
+        self.assertEqual(seen_pixels["overhead_pri2"], (12, 220, 90))
+
+    def test_tileset_visual_priority_editor_dialog(self) -> None:
+        from tkinter import ttk
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tkinter display unavailable: {exc}")
+            return
+        root.withdraw()
+        try:
+            app = StudioApp(root, ir_dir=self.ir_dir, graphics_dir=self.tmp / "rmxp" / "Graphics")
+            root.update_idletasks()
+            app.tab_db.current_table.set("tilesets")
+            app.tab_db.reload_entries(select_id=1)
+            app.tab_db._open_tileset_passages_dialog()
+            top = next(w for w in app.tab_db.winfo_children() if isinstance(w, tk.Toplevel))
+            top.update()
+            nb = next(w for w in top.winfo_children() if isinstance(w, ttk.Notebook))
+            tab_vis = top.nametowidget(nb.tabs()[0])
+            canvas = None
+            for ch in tab_vis.winfo_children():
+                for sub in ch.winfo_children():
+                    if isinstance(sub, tk.Canvas):
+                        canvas = sub
+            self.assertIsNotNone(canvas)
+            # Default mode is priority (0->1->2). Click tile index 0 (id=384) twice -> priority becomes 2
+            canvas.event_generate("<Button-1>", x=16, y=16)
+            canvas.event_generate("<Button-1>", x=16, y=16)
+            btn_save = next(w for w in top.winfo_children() if isinstance(w, ttk.Button))
+            btn_save.invoke()
+            root.update_idletasks()
+
+            ts_after = get_db_entry(self.ir_dir, "tilesets", 1)
+            self.assertEqual(ts_after["fields"]["priorities"]["data"][384], 2)
+        finally:
+            try:
+                if root.winfo_exists():
+                    root.destroy()
+            except Exception:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

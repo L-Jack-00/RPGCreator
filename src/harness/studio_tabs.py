@@ -563,38 +563,131 @@ class DatabaseTab(ttk.Frame):
         flds = entry.get("fields", {})
         passages = list(flds.get("passages", {}).get("data", []))
         priorities = list(flds.get("priorities", {}).get("data", []))
+        atlas_max = self.app.atlas.tileset_max_tile_id(ts_id) if self.app.atlas else 448
+        total_slots = max(len(passages), len(priorities), atlas_max)
+        while len(passages) < total_slots:
+            passages.append(0)
+        while len(priorities) < total_slots:
+            priorities.append(0)
 
         win = tk.Toplevel(self)
         win.title(f"Tileset #{ts_id} 통행(passages) & 우선순위(priorities)")
-        win.geometry("620x420")
-        txt = scrolledtext.ScrolledText(win, font=("Consolas", 9))
-        txt.pack(fill="both", expand=True, padx=6, pady=6)
-        payload = {
-            "note": "각 타일 ID별 passages 비트(0=통행가능, 15=불가)와 priorities(0..5)",
-            "passages_from_384": passages[384:448],
-            "priorities_from_384": priorities[384:448],
-        }
-        txt.insert("1.0", json.dumps(payload, ensure_ascii=False, indent=2))
+        win.geometry("680x560")
+
+        nb = ttk.Notebook(win)
+        nb.pack(fill="both", expand=True, padx=6, pady=6)
+
+        tab_vis = ttk.Frame(nb, padding=4)
+        tab_json = ttk.Frame(nb, padding=4)
+        nb.add(tab_vis, text="시각적 타일 편집기 (클릭)")
+        nb.add(tab_json, text="JSON 직접 편집")
+
+        mode_var = tk.StringVar(value="priority")
+        top_bar = ttk.Frame(tab_vis)
+        top_bar.pack(fill="x", pady=(0, 4))
+        ttk.Radiobutton(top_bar, text="우선순위 (★ 0→1→2→3→4→5)", variable=mode_var, value="priority").pack(side="left", padx=4)
+        ttk.Radiobutton(top_bar, text="통행 (O ↔ ×)", variable=mode_var, value="passage").pack(side="left", padx=4)
+        ttk.Radiobutton(top_bar, text="부쉬 (0x40 반투명)", variable=mode_var, value="bush").pack(side="left", padx=4)
+        ttk.Label(
+            tab_vis,
+            text="★2~5: 나무 나뭇잎·지붕 등 플레이어를 덮는 타일 | ★1: 같은 높이 Y-정렬 | 0: 바닥 아래",
+            foreground="#334155",
+        ).pack(anchor="w", pady=(0, 4))
+
+        c_wrap = ttk.Frame(tab_vis)
+        c_wrap.pack(fill="both", expand=True)
+        v_sb = ttk.Scrollbar(c_wrap, orient="vertical")
+        canvas = tk.Canvas(c_wrap, bg="#1e293b", yscrollcommand=v_sb.set)
+        v_sb.config(command=canvas.yview)
+        canvas.pack(side="left", fill="both", expand=True)
+        v_sb.pack(side="right", fill="y")
+
+        txt = scrolledtext.ScrolledText(tab_json, font=("Consolas", 9))
+        txt.pack(fill="both", expand=True)
+
+        reg_count = total_slots - 384
+        rows_cnt = max(1, (reg_count + 7) // 8)
+        cell_px = 42
+        tk_refs: List[Any] = []
+
+        def _sync_json_from_arrays() -> None:
+            payload = {
+                "note": "각 타일 ID별 passages 비트(0=통행가능, 15=불가, 64=부쉬)와 priorities(0..5: 2이상은 플레이어 위)",
+                "passages_from_384": passages[384:total_slots],
+                "priorities_from_384": priorities[384:total_slots],
+            }
+            txt.delete("1.0", "end")
+            txt.insert("1.0", json.dumps(payload, ensure_ascii=False, indent=2))
+
+        def _redraw_tiles() -> None:
+            canvas.delete("all")
+            tk_refs.clear()
+            for idx in range(reg_count):
+                tid = 384 + idx
+                col = idx % 8
+                row = idx // 8
+                x0 = col * cell_px + 6
+                y0 = row * cell_px + 6
+                if self.app.atlas:
+                    tk_im = self.app.atlas.get_tk_tile(ts_id, tid, 32)
+                    if tk_im is not None:
+                        tk_refs.append(tk_im)
+                        canvas.create_image(x0 + 4, y0 + 4, image=tk_im, anchor="nw")
+                pv = int(passages[tid])
+                pr = int(priorities[tid])
+                blocked = (pv & 0x0F) == 0x0F
+                bush = (pv & 0x40) != 0
+                mark = "★" + str(pr) if pr > 0 else ("×" if blocked else "O")
+                col_fg = "#fde047" if pr >= 2 else ("#7dd3fc" if pr == 1 else ("#f87171" if blocked else "#e2e8f0"))
+                canvas.create_rectangle(x0 + 3, y0 + 3, x0 + 37, y0 + 37, outline="#475569")
+                canvas.create_text(x0 + 20, y0 + 20, text=mark + ("▒" if bush else ""), fill=col_fg, font=("Consolas", 10, "bold"))
+            canvas.configure(scrollregion=(0, 0, 8 * cell_px + 16, rows_cnt * cell_px + 16))
+
+        def _on_tile_click(ev: Any) -> None:
+            cx = int(canvas.canvasx(ev.x)) - 6
+            cy = int(canvas.canvasy(ev.y)) - 6
+            if cx < 0 or cy < 0:
+                return
+            col = cx // cell_px
+            row = cy // cell_px
+            if col >= 8:
+                return
+            idx = row * 8 + col
+            tid = 384 + idx
+            if not (384 <= tid < total_slots):
+                return
+            m = mode_var.get()
+            if m == "priority":
+                priorities[tid] = (int(priorities[tid]) + 1) % 6
+            elif m == "passage":
+                passages[tid] = (passages[tid] & ~0x0F) if (passages[tid] & 0x0F) else (passages[tid] | 0x0F)
+            elif m == "bush":
+                passages[tid] = passages[tid] ^ 0x40
+            _sync_json_from_arrays()
+            _redraw_tiles()
+
+        canvas.bind("<Button-1>", _on_tile_click)
+        _sync_json_from_arrays()
+        _redraw_tiles()
 
         def _apply() -> None:
             try:
-                upd = json.loads(txt.get("1.0", "end"))
-                p_slice = [int(x) for x in upd.get("passages_from_384", [])]
-                pr_slice = [int(x) for x in upd.get("priorities_from_384", [])]
-                new_p = list(passages)
-                new_pr = list(priorities)
-                while len(new_p) < 384 + len(p_slice):
-                    new_p.append(0)
-                while len(new_pr) < 384 + len(pr_slice):
-                    new_pr.append(0)
-                for i, v in enumerate(p_slice):
-                    new_p[384 + i] = v
-                for i, v in enumerate(pr_slice):
-                    new_pr[384 + i] = v
-                p_tbl = dict(flds.get("passages", {"__type__": "Table", "dims": 1, "xsize": len(new_p), "ysize": 1, "zsize": 1}))
-                pr_tbl = dict(flds.get("priorities", {"__type__": "Table", "dims": 1, "xsize": len(new_pr), "ysize": 1, "zsize": 1}))
-                p_tbl["data"], p_tbl["xsize"] = new_p, len(new_p)
-                pr_tbl["data"], pr_tbl["xsize"] = new_pr, len(new_pr)
+                if nb.index(nb.select()) == 1:
+                    upd = json.loads(txt.get("1.0", "end"))
+                    p_slice = [int(x) for x in upd.get("passages_from_384", [])]
+                    pr_slice = [int(x) for x in upd.get("priorities_from_384", [])]
+                    while len(passages) < 384 + len(p_slice):
+                        passages.append(0)
+                    while len(priorities) < 384 + len(pr_slice):
+                        priorities.append(0)
+                    for i, v in enumerate(p_slice):
+                        passages[384 + i] = v
+                    for i, v in enumerate(pr_slice):
+                        priorities[384 + i] = v
+                p_tbl = dict(flds.get("passages", {"__type__": "Table", "dims": 1, "xsize": len(passages), "ysize": 1, "zsize": 1}))
+                pr_tbl = dict(flds.get("priorities", {"__type__": "Table", "dims": 1, "xsize": len(priorities), "ysize": 1, "zsize": 1}))
+                p_tbl["data"], p_tbl["xsize"] = list(passages), len(passages)
+                pr_tbl["data"], pr_tbl["xsize"] = list(priorities), len(priorities)
                 set_db_entry(self.app.ir_dir, "tilesets", ts_id, {"passages": p_tbl, "priorities": pr_tbl}, record_undo=True)
                 self.app.log_console(f"[Tileset #{ts_id}] passages/priorities 저장 완료")
                 self.app.reload_all()

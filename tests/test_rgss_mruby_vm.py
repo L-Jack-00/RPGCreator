@@ -106,7 +106,16 @@ tm.tileset = Bitmap.new("Graphics/Tilesets/TestSet")
 md = Table.new(20, 15, 3)
 md[0, 0, 0] = 384
 tm.map_data = md
+pr = Table.new(500)
+pr[384] = 2
+tm.priorities = pr
 tm.update
+under_sp = Sprite.new
+under_sp.bitmap = Bitmap.new(16, 16)
+under_sp.bitmap.fill_rect(0, 0, 16, 16, Color.new(15, 30, 240, 255))
+under_sp.x = 0
+under_sp.y = 0
+under_sp.z = 32
 sp = Sprite.new
 sp.bitmap = Bitmap.new(16, 16)
 sp.bitmap.fill_rect(0, 0, 16, 16, Color.new(20, 200, 80, 255))
@@ -127,6 +136,7 @@ Graphics.update
             self.assertEqual(vm.session.height, 480)
             self.assertEqual(vm.session.frame_rate, 40)
             frame = vm.session.last_frame
+            # Priority=2 tile at (0,0) covers under_sp (z=32) -> green/red tile wins over blue sprite
             self.assertEqual(frame.getpixel((10, 10))[:3], (220, 40, 60))
             self.assertEqual(frame.getpixel((70, 70))[:3], (20, 200, 80))
 

@@ -727,24 +727,40 @@ class RgssBitmap:
         if not self.disposed:
             self.image = self.image.filter(ImageFilter.BoxBlur(1))
 
+    _FONT_CACHE: Dict[Tuple[Tuple[str, ...], int, bool], ImageFont.ImageFont] = {}
+
     def _pil_font(self) -> ImageFont.ImageFont:
         fsize = max(8, int(self.font.size))
+        is_bold = bool(getattr(self.font, "bold", False))
         candidates = self.font.name if isinstance(self.font.name, list) else [self.font.name]
-        for nm in candidates:
-            s = str(nm or "").strip()
-            if not s:
-                continue
-            for cand in (
-                s,
-                f"C:/Windows/Fonts/{s}.ttf",
-                "C:/Windows/Fonts/malgun.ttf",
-                "C:/Windows/Fonts/arial.ttf",
-            ):
+        norm_names = tuple(str(nm or "").strip() for nm in candidates if str(nm or "").strip())
+        cache_key = (norm_names, fsize, is_bold)
+        cached = RgssBitmap._FONT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        fallbacks = (
+            ("C:/Windows/Fonts/malgunbd.ttf", "C:/Windows/Fonts/malgun.ttf", "C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/arial.ttf")
+            if is_bold
+            else ("C:/Windows/Fonts/malgun.ttf", "C:/Windows/Fonts/arial.ttf")
+        )
+        for nm in norm_names:
+            for cand in (nm, f"C:/Windows/Fonts/{nm}.ttf", *fallbacks):
                 try:
-                    return ImageFont.truetype(cand, fsize)
+                    fnt = ImageFont.truetype(cand, fsize)
+                    RgssBitmap._FONT_CACHE[cache_key] = fnt
+                    return fnt
                 except Exception:
                     pass
-        return ImageFont.load_default()
+        for cand in fallbacks:
+            try:
+                fnt = ImageFont.truetype(cand, fsize)
+                RgssBitmap._FONT_CACHE[cache_key] = fnt
+                return fnt
+            except Exception:
+                pass
+        fnt = ImageFont.load_default()
+        RgssBitmap._FONT_CACHE[cache_key] = fnt
+        return fnt
 
     def text_size(self, text: str) -> RgssRect:
         if self.disposed:
@@ -924,14 +940,21 @@ class RgssTilemap:
 
 
 class RgssInput:
-    """Keyboard/gamepad button state tracker implementing RGSS Input.trigger?/press?/repeat?/dir4/dir8."""
+    """Keyboard/gamepad/mouse input tracker implementing RGSS Input.trigger?/press?/repeat?/dir4/dir8."""
 
     def __init__(self) -> None:
         self._held: Dict[int, int] = {}
         self._next_held: set[int] = set()
+        self._latched_down: set[int] = set()
+        self.mouse_x: int = -1
+        self.mouse_y: int = -1
+        self._mouse_click: bool = False
+        self._next_mouse_click: bool = False
+        self._mouse_rclick: bool = False
+        self._next_mouse_rclick: bool = False
 
-    def set_key_state(self, key_code: int, is_down: bool) -> None:
-        code = _KEY_NAME_TO_CODE.get(str(key_code).upper(), 0) if isinstance(key_code, str) else int(key_code)
+    def set_key_state(self, key_code: Any, is_down: bool) -> None:
+        code = self._resolve_code(key_code)
         if code <= 0:
             return
         if is_down:
@@ -939,19 +962,41 @@ class RgssInput:
         else:
             self._next_held.discard(code)
 
+    def latch_key_down(self, key_code: Any) -> None:
+        """Latches a KEYDOWN edge so fast taps between frames are never dropped."""
+        code = self._resolve_code(key_code)
+        if code > 0:
+            self._latched_down.add(code)
+
+    def set_mouse_state(self, x: int, y: int, clicked: bool = False, right_clicked: bool = False) -> None:
+        self.mouse_x = int(x)
+        self.mouse_y = int(y)
+        if clicked:
+            self._next_mouse_click = True
+        if right_clicked:
+            self._next_mouse_rclick = True
+
     def inject_tap(self, key_code: Any) -> None:
         self.set_key_state(key_code, True)
 
     def update(self) -> None:
+        active = self._next_held | self._latched_down
+        self._latched_down.clear()
         new_held: Dict[int, int] = {}
-        for code in self._next_held:
+        for code in active:
             new_held[code] = self._held.get(code, 0) + 1
         self._held = new_held
+        self._mouse_click = self._next_mouse_click
+        self._next_mouse_click = False
+        self._mouse_rclick = self._next_mouse_rclick
+        self._next_mouse_rclick = False
 
     def _resolve_code(self, sym: Any) -> int:
         if isinstance(sym, int):
             return sym
         clean = str(sym).lstrip(":").upper()
+        if clean.isdigit():
+            return int(clean)
         return _KEY_NAME_TO_CODE.get(clean, 0)
 
     def press(self, sym: Any) -> bool:
@@ -1090,7 +1135,19 @@ class RgssRuntimeSession:
         for hid, obj in list(self._handles.items()):
             if getattr(obj, "disposed", False) or not getattr(obj, "visible", True):
                 continue
-            if isinstance(obj, (RgssSprite, RgssPlane, RgssWindow, RgssTilemap)):
+            if isinstance(obj, RgssTilemap):
+                vp = getattr(obj, "viewport", None)
+                if vp is not None and (vp.disposed or not vp.visible):
+                    continue
+                vz = vp.z if vp is not None else 0
+                vy = (vp.rect.y - vp.oy) if vp is not None else 0
+                # Ground layer (priority == 0)
+                drawables.append((vz * 10000 + int(getattr(obj, "z", 0)), hid, ("tilemap_pri", obj, 0, None)))
+                # Priority >= 1 slices sorted per row against Sprite.z (RMXP/VXA screen_z rule)
+                for ty, pri in self._collect_tilemap_priority_rows(obj):
+                    screen_row_z = (ty * 32 - int(obj.oy) + vy) + pri * 32 + 1
+                    drawables.append((vz * 10000 + screen_row_z, hid * 1000 + ty, ("tilemap_pri", obj, pri, ty)))
+            elif isinstance(obj, (RgssSprite, RgssPlane, RgssWindow)):
                 vp = getattr(obj, "viewport", None)
                 if vp is not None and (vp.disposed or not vp.visible):
                     continue
@@ -1100,6 +1157,13 @@ class RgssRuntimeSession:
         drawables.sort(key=lambda item: (item[0], item[1]))
 
         for _zkey, _hid, obj in drawables:
+            if isinstance(obj, tuple) and obj[0] == "tilemap_pri":
+                _tag, tm_obj, pri_filter, row_ty = obj
+                vp = getattr(tm_obj, "viewport", None)
+                vx = (vp.rect.x - vp.ox) if vp is not None else 0
+                vy = (vp.rect.y - vp.oy) if vp is not None else 0
+                self._render_tilemap(canvas, tm_obj, vx, vy, pri_filter=pri_filter, row_ty=row_ty)
+                continue
             vp = getattr(obj, "viewport", None)
             vx = (vp.rect.x - vp.ox) if vp is not None else 0
             vy = (vp.rect.y - vp.oy) if vp is not None else 0
@@ -1140,8 +1204,6 @@ class RgssRuntimeSession:
                         tmp = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
                         tmp.paste(obj.bitmap.image, (tx + vx, ty + vy))
                         canvas = Image.alpha_composite(canvas, tmp)
-            elif isinstance(obj, RgssTilemap):
-                self._render_tilemap(canvas, obj, vx, vy)
             elif isinstance(obj, RgssWindow) and obj.width > 0 and obj.height > 0 and obj.openness > 0:
                 wx, wy = int(obj.x + vx), int(obj.y + vy)
                 ww, wh = int(obj.width), max(2, int(obj.height * obj.openness // 255))
@@ -1161,21 +1223,57 @@ class RgssRuntimeSession:
         self.last_frame = canvas
         return canvas
 
-    def _render_tilemap(self, canvas: Image.Image, tm: RgssTilemap, vx: int, vy: int) -> None:
+    def _tile_priority(self, tm: RgssTilemap, tid: int) -> int:
+        if tm.priorities is not None:
+            return max(0, int(tm.priorities.get(tid)))
+        if tm.mode == "rgss3" and tm.flags is not None:
+            return 4 if (int(tm.flags.get(tid)) & 0x10) != 0 else 0
+        return 0
+
+    def _collect_tilemap_priority_rows(self, tm: RgssTilemap) -> List[Tuple[int, int]]:
+        """Returns sorted (ty, pri) pairs for non-zero priority tiles in a Tilemap."""
+        if tm.map_data is None or (tm.priorities is None and tm.flags is None):
+            return []
+        if tm.map_data.xsize <= 0 or tm.map_data.ysize <= 0:
+            return []
+        pairs: set[Tuple[int, int]] = set()
+        for z in range(tm.map_data.zsize):
+            for ty in range(tm.map_data.ysize):
+                for tx in range(tm.map_data.xsize):
+                    tid = tm.map_data.get(tx, ty, z)
+                    if tid <= 0:
+                        continue
+                    pri = self._tile_priority(tm, tid)
+                    if pri > 0:
+                        pairs.add((ty, pri))
+        return sorted(pairs)
+
+    def _render_tilemap(
+        self,
+        canvas: Image.Image,
+        tm: RgssTilemap,
+        vx: int,
+        vy: int,
+        pri_filter: Optional[int] = None,
+        row_ty: Optional[int] = None,
+    ) -> None:
         """Composites visible 32x32 tiles from an RGSS1 or RGSS3 Tilemap onto canvas."""
         if tm.map_data is None or tm.map_data.xsize <= 0 or tm.map_data.ysize <= 0:
             return
         ts = 32
         start_x = max(0, (int(tm.ox) - vx) // ts - 1)
-        start_y = max(0, (int(tm.oy) - vy) // ts - 1)
+        start_y = row_ty if row_ty is not None else max(0, (int(tm.oy) - vy) // ts - 1)
         end_x = min(tm.map_data.xsize, start_x + canvas.width // ts + 3)
-        end_y = min(tm.map_data.ysize, start_y + canvas.height // ts + 3)
+        end_y = (row_ty + 1) if row_ty is not None else min(tm.map_data.ysize, start_y + canvas.height // ts + 3)
+        end_y = min(tm.map_data.ysize, end_y)
         for z in range(tm.map_data.zsize):
             for ty in range(start_y, end_y):
                 py = ty * ts - int(tm.oy) + vy
                 for tx in range(start_x, end_x):
                     tid = tm.map_data.get(tx, ty, z)
                     if tid <= 0:
+                        continue
+                    if pri_filter is not None and self._tile_priority(tm, tid) != pri_filter:
                         continue
                     px = tx * ts - int(tm.ox) + vx
                     src_tile = self._extract_rgss_tile(tm, tid)
@@ -1289,6 +1387,13 @@ class RgssRuntimeSession:
                 return self.input.dir4()
             if kind == "dir8":
                 return self.input.dir8()
+            if kind == "mouse":
+                return {
+                    "x": self.input.mouse_x,
+                    "y": self.input.mouse_y,
+                    "click": self.input._mouse_click,
+                    "rclick": self.input._mouse_rclick,
+                }
             sym = payload.get("sym")
             if kind == "trigger":
                 return self.input.trigger(sym)
